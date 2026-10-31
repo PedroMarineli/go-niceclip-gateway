@@ -94,6 +94,7 @@ func main() {
 	mux.HandleFunc("/api/cache/stats", srv.handleCacheStats)
 	mux.HandleFunc("/api/cache", srv.handleClearCache)
 
+	mux.HandleFunc("/api/upload/video", srv.handleUploadVideo)
 	mux.HandleFunc("/api/upload/image", srv.handleUploadOverlayImage)
 	mux.HandleFunc("/api/assets/upload", srv.handleUploadUserAsset)
 	mux.HandleFunc("/api/assets", srv.handleListAssets)
@@ -692,8 +693,64 @@ func (s *Server) handleClearCache(w http.ResponseWriter, r *http.Request) {
 }
 
 // ============================================================================
-// ASSETS & OVERLAYS (/api/assets/*, /api/upload/image)
+// ASSETS & OVERLAYS (/api/assets/*, /api/upload/video, /api/upload/image)
 // ============================================================================
+
+func (s *Server) handleUploadVideo(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "Multipart inválido: "+err.Error())
+		return
+	}
+	for {
+		part, err := reader.NextPart()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if part.FormName() != "file" && part.FileName() == "" {
+			part.Close()
+			continue
+		}
+		origName := media.CleanBaseName(part.FileName())
+		if origName == "" {
+			origName = fmt.Sprintf("upload_%d.mp4", time.Now().Unix())
+		}
+		_ = os.MkdirAll(s.store.MediaDir, 0755)
+		targetPath := filepath.Join(s.store.MediaDir, origName)
+		out, err := os.Create(targetPath)
+		if err != nil {
+			part.Close()
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		written, copyErr := io.Copy(out, part)
+		out.Close()
+		part.Close()
+		if copyErr != nil {
+			writeError(w, http.StatusInternalServerError, copyErr.Error())
+			return
+		}
+		hURL := hostURL(r)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success":         true,
+			"filename":        origName,
+			"file_path":       targetPath,
+			"file_size_bytes": written,
+			"url":             fmt.Sprintf("%s/media/%s", hURL, origName),
+			"relative_url":    fmt.Sprintf("/media/%s", origName),
+		})
+		return
+	}
+	writeError(w, http.StatusBadRequest, "Nenhum arquivo de vídeo enviado no campo 'file'")
+}
 
 func (s *Server) handleUploadOverlayImage(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
