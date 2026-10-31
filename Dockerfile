@@ -5,6 +5,9 @@ WORKDIR /workspace
 COPY go-niceclip-pkg ./go-niceclip-pkg
 COPY go-niceclip-gateway ./go-niceclip-gateway
 
+WORKDIR /workspace/go-niceclip-pkg
+RUN go test ./... -v
+
 WORKDIR /workspace/go-niceclip-gateway
 RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /out/go-niceclip-gateway ./cmd/gateway
 
