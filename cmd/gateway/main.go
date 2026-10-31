@@ -74,7 +74,9 @@ func main() {
 	mux.HandleFunc("/static/media/", srv.handleStreamMedia)
 
 	// 3. WebSocket Hub em Tempo Real
+	mux.HandleFunc("/api/ws/events", srv.handleGlobalEvents)
 	mux.HandleFunc("/api/ws/jobs/", srv.handleWebSocket)
+	mux.HandleFunc("/api/system/pipeline", srv.handlePipelineStatus)
 
 	// 4. Rotas REST API (/api/*)
 	mux.HandleFunc("/api/jobs/process", srv.handleJobsProcess)
@@ -289,6 +291,82 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			_ = client.WriteText("pong")
 		}
 	}
+}
+
+// ============================================================================
+// MONITORAMENTO GLOBAL (/api/ws/events + /api/system/pipeline)
+// ============================================================================
+
+// handleGlobalEvents transmite TODOS os eventos de progresso (jobs + renders) em um único WebSocket.
+func (s *Server) handleGlobalEvents(w http.ResponseWriter, r *http.Request) {
+	client, err := ws.Upgrade(w, r)
+	if err != nil {
+		return
+	}
+	s.wsHub.Register(ws.GlobalChannel, client)
+	defer s.wsHub.Unregister(ws.GlobalChannel, client)
+	for {
+		msg, err := client.ReadText()
+		if err != nil {
+			break
+		}
+		if msg == "ping" {
+			_ = client.WriteText(`{"type":"pong"}`)
+		}
+	}
+}
+
+// handlePipelineStatus retorna um snapshot do estado de todo o pipeline de microsserviços.
+func (s *Server) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
+	jobs := s.store.ListJobs()
+	active := []map[string]interface{}{}
+	completed, failed := 0, 0
+	for _, j := range jobs {
+		switch j.Status {
+		case models.StatusCompleted:
+			completed++
+		case models.StatusFailed:
+			failed++
+		default:
+			active = append(active, map[string]interface{}{
+				"job_id":      j.JobID,
+				"status":      j.Status,
+				"progress":    j.Progress,
+				"stage":       j.Stage,
+				"message":     j.Message,
+				"video_title": j.VideoTitle,
+				"updated_at":  j.UpdatedAt,
+			})
+		}
+	}
+	clips := s.store.ListAllClips()
+	tiers := map[string]int{"S": 0, "A": 0, "B": 0}
+	for _, c := range clips {
+		tiers[c.Tier]++
+	}
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"postgres":   s.store.IsPostgresConnected(),
+		"redis":      s.broker.IsRedisAvailable(),
+		"ws_clients": s.wsHub.ClientCount(),
+		"uptime_sec": time.Since(s.startTime).Seconds(),
+		"requests":   s.reqCount.Load(),
+		"queues": map[string]int{
+			"ingest": s.broker.QueueLength(broker.QueueIngest),
+			"ai":     s.broker.QueueLength(broker.QueueAI),
+			"curate": s.broker.QueueLength(broker.QueueCurate),
+			"render": s.broker.QueueLength(broker.QueueRender),
+		},
+		"jobs": map[string]interface{}{
+			"total":     len(jobs),
+			"completed": completed,
+			"failed":    failed,
+			"active":    active,
+		},
+		"clips": map[string]interface{}{
+			"total": len(clips),
+			"tiers": tiers,
+		},
+	})
 }
 
 // ============================================================================
