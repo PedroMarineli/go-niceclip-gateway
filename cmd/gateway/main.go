@@ -52,8 +52,8 @@ func main() {
 	// Assina eventos do Redis Pub/Sub (e fila em memória) para sincronizar o estado e emitir via WebSocket
 	br.SubscribeProgress(func(ev models.JobProgressEvent) {
 		st.UpdateJobProgress(ev)
-		if ev.Status == models.StatusCompleted || ev.Status == models.StatusFailed {
-			// Recarrega do disco caso um worker externo tenha adicionado novos clipes
+		if ev.Status == models.StatusCompleted || ev.Status == models.StatusFailed || ev.Status == models.StatusTranscribing || strings.Contains(ev.Stage, "Cortes Prontos") {
+			// Recarrega do PostgreSQL caso um worker externo tenha atualizado título, vídeo ou adicionado novos clipes
 			st.LoadFromDisk()
 		}
 		hub.Broadcast(ev)
@@ -92,6 +92,8 @@ func main() {
 	mux.HandleFunc("/api/config", srv.handleConfig)
 	mux.HandleFunc("/api/system/diagnostics", srv.handleDiagnostics)
 	mux.HandleFunc("/api/system/test-llm", srv.handleTestLLM)
+	mux.HandleFunc("/api/system/whisper/preload", srv.handlePreloadWhisper)
+	mux.HandleFunc("/api/system/cookies", srv.handleUploadCookies)
 
 	mux.HandleFunc("/api/cache/stats", srv.handleCacheStats)
 	mux.HandleFunc("/api/cache", srv.handleClearCache)
@@ -350,6 +352,7 @@ func (s *Server) handlePipelineStatus(w http.ResponseWriter, r *http.Request) {
 		"ws_clients": s.wsHub.ClientCount(),
 		"uptime_sec": time.Since(s.startTime).Seconds(),
 		"requests":   s.reqCount.Load(),
+		"workers":    s.broker.WorkersAlive("ingest", "ai", "curator", "render"),
 		"queues": map[string]int{
 			"ingest": s.broker.QueueLength(broker.QueueIngest),
 			"ai":     s.broker.QueueLength(broker.QueueAI),
@@ -437,6 +440,42 @@ func (s *Server) handleJobsSubroutes(w http.ResponseWriter, r *http.Request) {
 	}
 	jobID := parts[0]
 
+	// POST /api/jobs/{job_id}/cancel
+	if len(parts) == 2 && parts[1] == "cancel" && r.Method == http.MethodPost {
+		var body struct {
+			Action string `json:"action"` // "cancel" | "stop_live"
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		action := strings.ToLower(strings.TrimSpace(body.Action))
+		if action == "" {
+			action = "cancel"
+		}
+		s.broker.PublishCancel(jobID, action)
+		if action == "cancel" {
+			cancelMsg := "Processamento cancelado pelo usuário."
+			if job, ok := s.store.GetJob(jobID); ok {
+				job.Status = models.StatusFailed
+				job.Stage = "Cancelado"
+				job.Message = cancelMsg
+				job.Error = &cancelMsg
+				job.UpdatedAt = float64(time.Now().Unix())
+				s.store.UpsertJob(*job)
+			}
+			ev := models.NewProgressEvent(jobID, models.StatusFailed, 0, "Cancelado", cancelMsg)
+			s.broker.PublishProgress(ev)
+		} else {
+			ev := models.NewProgressEvent(jobID, models.StatusAnalyzing, 92.0, "Encerrando Live", "Parada solicitada! Consolidando blocos gravados em MP4 único...")
+			s.broker.PublishProgress(ev)
+		}
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success": true,
+			"job_id":  jobID,
+			"action":  action,
+			"message": "Sinal enviado ao worker de ingestão.",
+		})
+		return
+	}
+
 	// POST /api/jobs/{job_id}/clips/{clip_id}/render
 	if len(parts) == 4 && parts[1] == "clips" && parts[3] == "render" && r.Method == http.MethodPost {
 		s.renderClipHandler(w, r, parts[2])
@@ -492,6 +531,24 @@ func (s *Server) handleLivesSubroutes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	jobID := parts[0]
+
+	// PATCH /api/lives/{job_id}/facecam
+	if len(parts) == 2 && parts[1] == "facecam" && (r.Method == http.MethodPatch || r.Method == http.MethodPost) {
+		var box models.FacecamBox
+		if err := json.NewDecoder(r.Body).Decode(&box); err != nil {
+			writeError(w, http.StatusBadRequest, "FacecamBox inválida: "+err.Error())
+			return
+		}
+		updatedCount := s.store.UpdateLiveFacecam(jobID, box)
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success":       true,
+			"job_id":        jobID,
+			"updated_clips": updatedCount,
+			"facecam":       box,
+			"message":       fmt.Sprintf("Enquadramento da Facecam aplicado para %d cortes da live!", updatedCount),
+		})
+		return
+	}
 
 	// POST /api/lives/{job_id}/clips
 	if len(parts) == 2 && parts[1] == "clips" && r.Method == http.MethodPost {
@@ -631,6 +688,13 @@ func (s *Server) renderClipHandler(w http.ResponseWriter, r *http.Request, clipI
 		return
 	}
 
+	if renderReq.RenderEngine == "" {
+		cfg := s.store.GetConfig()
+		if cfg.Studio.PreferredEncoder != "" {
+			renderReq.RenderEngine = cfg.Studio.PreferredEncoder
+		}
+	}
+
 	renderID := fmt.Sprintf("render_%s_%x", clipID, time.Now().UnixNano()%0xffffff)
 	jobID := rec.JobID
 	if jobID == "" {
@@ -716,14 +780,14 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, s.store.GetConfig())
-	case http.MethodPost:
-		var cfg models.SystemConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-			writeError(w, http.StatusBadRequest, err.Error())
+	case http.MethodPatch, http.MethodPost:
+		currentCfg := s.store.GetConfig()
+		if err := json.NewDecoder(r.Body).Decode(&currentCfg); err != nil {
+			writeError(w, http.StatusBadRequest, "Configuração inválida: "+err.Error())
 			return
 		}
-		_ = s.store.SaveConfig(cfg)
-		writeJSON(w, http.StatusOK, cfg)
+		_ = s.store.SaveConfig(currentCfg)
+		writeJSON(w, http.StatusOK, currentCfg)
 	default:
 		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
 	}
@@ -745,6 +809,96 @@ func (s *Server) handleTestLLM(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, handlers.TestLLMConnection(req))
+}
+
+func (s *Server) handlePreloadWhisper(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	var body struct {
+		Model  string `json:"model"`
+		Device string `json:"device"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	cfg := s.store.GetConfig()
+	if body.Model == "" {
+		body.Model = cfg.Whisper.DefaultModel
+	}
+	if body.Model == "" {
+		body.Model = "base"
+	}
+	if body.Device == "" {
+		body.Device = cfg.Whisper.DevicePreference
+	}
+	preloadID := fmt.Sprintf("preload_whisper_%x", time.Now().UnixNano()%0xffffff)
+	s.broker.Enqueue(broker.QueueAI, preloadID, map[string]interface{}{
+		"action": "preload_whisper",
+		"model":  body.Model,
+		"device": body.Device,
+	})
+	writeJSON(w, http.StatusAccepted, map[string]interface{}{
+		"success":    true,
+		"preload_id": preloadID,
+		"model":      body.Model,
+		"device":     body.Device,
+		"message":    fmt.Sprintf("Solicitação de verificação/download do Faster-Whisper (%s) enviada ao py-niceclip-ai!", body.Model),
+	})
+}
+
+func (s *Server) handleUploadCookies(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed")
+		return
+	}
+	configDir := filepath.Join(s.store.DataDir, "config")
+	_ = os.MkdirAll(configDir, 0755)
+	cookiesPath := filepath.Join(configDir, "cookies.txt")
+
+	ct := r.Header.Get("Content-Type")
+	if strings.Contains(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		f, _, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "Arquivo 'file' ausente")
+			return
+		}
+		defer f.Close()
+		b, err := io.ReadAll(f)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := os.WriteFile(cookiesPath, b, 0600); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	} else {
+		var body struct {
+			Content string `json:"content"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.Content) == "" {
+			writeError(w, http.StatusBadRequest, "Conteúdo Netscape cookies.txt vazio ou inválido")
+			return
+		}
+		if err := os.WriteFile(cookiesPath, []byte(body.Content), 0600); err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+	}
+
+	cfg := s.store.GetConfig()
+	cfg.YoutubeCookiesPath = &cookiesPath
+	_ = s.store.SaveConfig(cfg)
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{
+		"success":      true,
+		"cookies_path": cookiesPath,
+		"message":      "Arquivo cookies.txt salvo no volume e vinculado ao yt-dlp no PostgreSQL!",
+	})
 }
 
 func (s *Server) handleCacheStats(w http.ResponseWriter, r *http.Request) {

@@ -20,22 +20,48 @@ import (
 // TestLLMConnection testa a conectividade e mede a latência (ms) com Ollama, Gemini, Groq ou OpenAI.
 func TestLLMConnection(req models.LLMTestRequest) models.LLMTestResponse {
 	prov := strings.ToLower(strings.TrimSpace(req.Provider))
-	if prov == "" {
-		prov = "ollama"
+	// Fallback inteligente para chaves Gemini/Groq/OpenAI caso o provedor tenha vindo como ollama
+	if prov == "" || prov == "ollama" {
+		if strings.HasPrefix(strings.TrimSpace(req.APIKey), "AIza") || strings.HasPrefix(strings.TrimSpace(req.APIKey), "AQ.") {
+			prov = "gemini"
+		} else if strings.HasPrefix(strings.TrimSpace(req.APIKey), "gsk_") {
+			prov = "groq"
+		} else if strings.HasPrefix(strings.TrimSpace(req.APIKey), "sk-") {
+			prov = "openai"
+		} else if prov == "" {
+			prov = "ollama"
+		}
 	}
 	t0 := time.Now()
 	client := &http.Client{Timeout: 6 * time.Second}
 
 	switch prov {
+	case "none", "offline", "disabled":
+		lat := 0.5
+		return models.LLMTestResponse{
+			Success:   true,
+			Provider:  "offline",
+			Message:   "Copywriter Heurístico Offline ativo (extrai frases de pico acústico da transcrição sem depender de API externa).",
+			LatencyMs: &lat,
+		}
+
 	case "ollama":
 		baseURL := strings.TrimRight(req.OllamaURL, "/")
 		if baseURL == "" {
 			baseURL = strings.TrimRight(os.Getenv("OLLAMA_BASE_URL"), "/")
 		}
 		if baseURL == "" {
-			baseURL = "http://localhost:11434"
+			baseURL = "http://host.docker.internal:11434"
 		}
 		resp, err := client.Get(baseURL + "/api/tags")
+		if err != nil && strings.Contains(baseURL, "localhost") {
+			altURL := strings.Replace(baseURL, "localhost", "host.docker.internal", 1)
+			if r2, e2 := client.Get(altURL + "/api/tags"); e2 == nil {
+				resp = r2
+				err = nil
+				baseURL = altURL
+			}
+		}
 		lat := math.Round(float64(time.Since(t0).Microseconds())/100.0) / 10.0
 		if err != nil {
 			return models.LLMTestResponse{
@@ -102,11 +128,29 @@ func TestLLMConnection(req models.LLMTestRequest) models.LLMTestResponse {
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode == http.StatusOK {
+			var gemModels struct {
+				Models []struct {
+					Name string `json:"name"`
+				} `json:"models"`
+			}
+			_ = json.NewDecoder(resp.Body).Decode(&gemModels)
+			var found []string
+			for _, m := range gemModels.Models {
+				cleanName := strings.TrimPrefix(m.Name, "models/")
+				if strings.Contains(cleanName, "gemini") {
+					found = append(found, cleanName)
+				}
+			}
+			msg := "Chave Google Gemini autenticada com sucesso!"
+			if len(found) > 0 {
+				msg = fmt.Sprintf("Chave Google Gemini autenticada! %d modelo(s) disponíveis.", len(found))
+			}
 			return models.LLMTestResponse{
-				Success:   true,
-				Provider:  "gemini",
-				Message:   "Chave Google Gemini autenticada com sucesso!",
-				LatencyMs: &lat,
+				Success:     true,
+				Provider:    "gemini",
+				Message:     msg,
+				LatencyMs:   &lat,
+				ModelsFound: found,
 			}
 		}
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 200))
