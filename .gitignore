@@ -3,6 +3,6 @@
 *.out
 .env
 go-niceclip-gateway
-gateway
+/gateway
 
 
