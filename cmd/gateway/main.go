@@ -28,6 +28,8 @@ type Server struct {
 	store     *store.Store
 	broker    *broker.Broker
 	wsHub     *ws.Hub
+	cors      CORSConfig
+	auth      AuthConfig
 	reqCount  atomic.Uint64
 	startTime time.Time
 }
@@ -41,11 +43,19 @@ func main() {
 	st := store.NewStore(os.Getenv("DATA_DIR"))
 	br := broker.NewBroker(os.Getenv("REDIS_ADDR"))
 	hub := ws.NewHub()
+	corsCfg := LoadCORSConfigFromEnv()
+	authCfg := LoadAuthConfigFromEnv()
+
+	if !authCfg.Enabled && !authCfg.Required {
+		log.Printf("⚠️ GATEWAY_API_KEY não configurada: autenticação em rotas administrativas/mutação desabilitada (defina GATEWAY_API_KEY ou GATEWAY_AUTH_REQUIRED=true).")
+	}
 
 	srv := &Server{
 		store:     st,
 		broker:    br,
 		wsHub:     hub,
+		cors:      corsCfg,
+		auth:      authCfg,
 		startTime: time.Now(),
 	}
 
@@ -59,56 +69,7 @@ func main() {
 		hub.Broadcast(ev)
 	})
 
-	mux := http.NewServeMux()
-
-	// 1. Probes de Observabilidade e Métricas SRE
-	mux.HandleFunc("/health/live", srv.handleLiveness)
-	mux.HandleFunc("/health/ready", srv.handleReadiness)
-	mux.HandleFunc("/health", srv.handleHealth)
-	mux.HandleFunc("/metrics", srv.handleMetrics)
-
-	// 2. Streaming de Mídia HTTP 206 Partial Content (Range)
-	mux.HandleFunc("/media/exports/", srv.handleStreamExport)
-	mux.HandleFunc("/media/", srv.handleStreamMedia)
-	mux.HandleFunc("/static/exports/", srv.handleStreamExport)
-	mux.HandleFunc("/static/media/", srv.handleStreamMedia)
-
-	// 3. WebSocket Hub em Tempo Real
-	mux.HandleFunc("/api/ws/events", srv.handleGlobalEvents)
-	mux.HandleFunc("/api/ws/jobs/", srv.handleWebSocket)
-	mux.HandleFunc("/api/system/pipeline", srv.handlePipelineStatus)
-
-	// 4. Rotas REST API (/api/*)
-	mux.HandleFunc("/api/jobs/process", srv.handleJobsProcess)
-	mux.HandleFunc("/api/jobs", srv.handleJobsRoot)
-	mux.HandleFunc("/api/jobs/", srv.handleJobsSubroutes)
-
-	mux.HandleFunc("/api/lives", srv.handleLivesRoot)
-	mux.HandleFunc("/api/lives/", srv.handleLivesSubroutes)
-
-	mux.HandleFunc("/api/clips", srv.handleClipsRoot)
-	mux.HandleFunc("/api/clips/", srv.handleClipsSubroutes)
-
-	mux.HandleFunc("/api/config", srv.handleConfig)
-	mux.HandleFunc("/api/system/diagnostics", srv.handleDiagnostics)
-	mux.HandleFunc("/api/system/test-llm", srv.handleTestLLM)
-	mux.HandleFunc("/api/system/whisper/preload", srv.handlePreloadWhisper)
-	mux.HandleFunc("/api/system/cookies", srv.handleUploadCookies)
-
-	mux.HandleFunc("/api/cache/stats", srv.handleCacheStats)
-	mux.HandleFunc("/api/cache", srv.handleClearCache)
-
-	mux.HandleFunc("/api/upload/video", srv.handleUploadVideo)
-	mux.HandleFunc("/api/upload/image", srv.handleUploadOverlayImage)
-	mux.HandleFunc("/api/assets/upload", srv.handleUploadUserAsset)
-	mux.HandleFunc("/api/assets", srv.handleListAssets)
-	mux.HandleFunc("/api/assets/", srv.handleDeleteAsset)
-
-	mux.HandleFunc("/api/exports/open-folder", srv.handleOpenExportsFolder)
-	mux.HandleFunc("/api/exports", srv.handleListExports)
-	mux.HandleFunc("/api/exports/", srv.handleExportsSubroutes)
-
-	handler := srv.corsMiddleware(mux)
+	handler := srv.handler()
 
 	log.Printf("🚀 go-niceclip-gateway v4.0 ouvindo em http://0.0.0.0:%s (DataDir: %s)", port, st.DataDir)
 	if err := http.ListenAndServe("0.0.0.0:"+port, handler); err != nil {
@@ -116,21 +77,57 @@ func main() {
 	}
 }
 
-func (s *Server) corsMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		s.reqCount.Add(1)
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Credentials", "true")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "*")
-		w.Header().Set("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges, Content-Length")
+func (s *Server) handler() http.Handler {
+	mux := http.NewServeMux()
 
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusOK)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
+	// 1. Probes de Observabilidade e Métricas SRE
+	mux.HandleFunc("/health/live", s.handleLiveness)
+	mux.HandleFunc("/health/ready", s.handleReadiness)
+	mux.HandleFunc("/health", s.handleHealth)
+	mux.HandleFunc("/metrics", s.handleMetrics)
+
+	// 2. Streaming de Mídia HTTP 206 Partial Content (Range)
+	mux.HandleFunc("/media/exports/", s.handleStreamExport)
+	mux.HandleFunc("/media/", s.handleStreamMedia)
+	mux.HandleFunc("/static/exports/", s.handleStreamExport)
+	mux.HandleFunc("/static/media/", s.handleStreamMedia)
+
+	// 3. WebSocket Hub em Tempo Real
+	mux.HandleFunc("/api/ws/events", s.handleGlobalEvents)
+	mux.HandleFunc("/api/ws/jobs/", s.handleWebSocket)
+	mux.HandleFunc("/api/system/pipeline", s.handlePipelineStatus)
+
+	// 4. Rotas REST API (/api/*)
+	mux.HandleFunc("/api/jobs/process", s.handleJobsProcess)
+	mux.HandleFunc("/api/jobs", s.handleJobsRoot)
+	mux.HandleFunc("/api/jobs/", s.handleJobsSubroutes)
+
+	mux.HandleFunc("/api/lives", s.handleLivesRoot)
+	mux.HandleFunc("/api/lives/", s.handleLivesSubroutes)
+
+	mux.HandleFunc("/api/clips", s.handleClipsRoot)
+	mux.HandleFunc("/api/clips/", s.handleClipsSubroutes)
+
+	mux.HandleFunc("/api/config", s.handleConfig)
+	mux.HandleFunc("/api/system/diagnostics", s.handleDiagnostics)
+	mux.HandleFunc("/api/system/test-llm", s.handleTestLLM)
+	mux.HandleFunc("/api/system/whisper/preload", s.handlePreloadWhisper)
+	mux.HandleFunc("/api/system/cookies", s.handleUploadCookies)
+
+	mux.HandleFunc("/api/cache/stats", s.handleCacheStats)
+	mux.HandleFunc("/api/cache", s.handleClearCache)
+
+	mux.HandleFunc("/api/upload/video", s.handleUploadVideo)
+	mux.HandleFunc("/api/upload/image", s.handleUploadOverlayImage)
+	mux.HandleFunc("/api/assets/upload", s.handleUploadUserAsset)
+	mux.HandleFunc("/api/assets", s.handleListAssets)
+	mux.HandleFunc("/api/assets/", s.handleDeleteAsset)
+
+	mux.HandleFunc("/api/exports/open-folder", s.handleOpenExportsFolder)
+	mux.HandleFunc("/api/exports", s.handleListExports)
+	mux.HandleFunc("/api/exports/", s.handleExportsSubroutes)
+
+	return s.corsMiddleware(s.authMiddleware(mux))
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
