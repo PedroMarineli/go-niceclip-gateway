@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -237,22 +238,43 @@ func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
 // STREAMING DE VÍDEO HTTP 206 PARTIAL CONTENT
 // ============================================================================
 
+func extractRelativeStreamPath(r *http.Request, prefixes ...string) string {
+	pathVal := r.URL.Path
+	if r.URL.RawPath != "" {
+		pathVal = r.URL.RawPath
+	}
+	for _, prefix := range prefixes {
+		if strings.HasPrefix(pathVal, prefix) {
+			return strings.TrimPrefix(pathVal, prefix)
+		}
+	}
+	return ""
+}
+
 func (s *Server) handleStreamExport(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/media/exports/")
-	rel = strings.TrimPrefix(rel, "/static/exports/")
-	target := media.FindMediaFile(rel, s.store.DataDir, s.store.ExtraMediaPaths())
-	if target == "" {
-		target = filepath.Join(s.store.ExportsDir, rel)
+	rel := extractRelativeStreamPath(r, "/media/exports/", "/static/exports/")
+	target, err := media.FindPublicMediaFileInRoots(rel, []string{s.store.ExportsDir}, nil)
+	if err != nil {
+		if errors.Is(err, media.ErrInvalidMediaPath) {
+			writeError(w, http.StatusBadRequest, "Caminho de exportação inválido")
+			return
+		}
+		writeError(w, http.StatusNotFound, "Arquivo de exportação não encontrado")
+		return
 	}
 	media.StreamVideoFile(w, r, target)
 }
 
 func (s *Server) handleStreamMedia(w http.ResponseWriter, r *http.Request) {
-	rel := strings.TrimPrefix(r.URL.Path, "/media/")
-	rel = strings.TrimPrefix(rel, "/static/media/")
-	target := media.FindMediaFile(rel, s.store.DataDir, s.store.ExtraMediaPaths())
-	if target == "" {
-		target = filepath.Join(s.store.MediaDir, rel)
+	rel := extractRelativeStreamPath(r, "/media/", "/static/media/")
+	target, err := media.FindPublicMediaFile(rel, s.store.DataDir, s.store.ExtraMediaPaths())
+	if err != nil {
+		if errors.Is(err, media.ErrInvalidMediaPath) {
+			writeError(w, http.StatusBadRequest, "Caminho de mídia inválido")
+			return
+		}
+		writeError(w, http.StatusNotFound, "Arquivo de mídia não encontrado")
+		return
 	}
 	media.StreamVideoFile(w, r, target)
 }
